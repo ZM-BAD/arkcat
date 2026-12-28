@@ -1,6 +1,6 @@
 /**
  * 资产下载服务（Spec 047）：任务队列（最多 3 并发 + 排队）、进度回调、取消、沙箱 cacheDir 落盘。
- * 下载用 httpRequest + dataReceive 流式写盘（fileIO），不走 GitHttpClient（其不暴露流）。
+ * 下载用 httpRequest 接收完整响应后异步写盘（fileIO），不走 GitHttpClient（其不暴露流）。
  * 048 若需下载引用同一服务。
  */
 import { http } from '@kit.NetworkKit';
@@ -9,7 +9,6 @@ import { common } from '@kit.AbilityKit';
 import { hilog } from '@kit.PerformanceAnalysisKit';
 
 const MAX_CONCURRENT = 3;
-const CHUNK = 1024 * 64;
 
 /** 排队恢复用的完整启动参数 */
 interface DownloadParams {
@@ -72,8 +71,9 @@ export class DownloadService {
 
   /** 取消任务（排队中移除；下载中 destroy 连接；已完成忽略） */
   static cancel(id: string): void {
-    const task = DownloadService.tasks.find((t: DownloadTask) => t.id === id);
-    if (task === undefined || task.state === 'done' || task.state === 'canceled') {
+    const task = DownloadService.tasks.find((t: DownloadTask) => t.id === id
+      && (t.state === 'running' || t.state === 'queued'));
+    if (task === undefined) {
       return;
     }
     const attr = DownloadService.cancelWanted.get(id);
@@ -124,7 +124,7 @@ export class DownloadService {
 
   private static start(token: string, url: string, assetId: string, name: string,
     hostContext: common.UIAbilityContext): void {
-    const task = DownloadService.tasks.find((t: DownloadTask) => t.id === assetId);
+    const task = DownloadService.tasks.find((t: DownloadTask) => t.id === assetId && t.state === 'queued');
     if (task === undefined) {
       return;
     }
@@ -136,18 +136,6 @@ export class DownloadService {
     const req = http.createHttp();
     DownloadService.cancelWanted.set(assetId, req);
     const path = `${hostContext.cacheDir}/release_${assetId.replace(/[^a-zA-Z0-9]/g, '_')}_${name}`;
-    let file: fs.File | null = null;
-    try {
-      file = fs.openSync(path, fs.OpenMode.READ_WRITE | fs.OpenMode.CREATE | fs.OpenMode.TRUNC);
-    } catch (e) {
-      task.state = 'error';
-      task.error = `${e}`;
-      DownloadService.emit(task);
-      DownloadService.pumpNext();
-      return;
-    }
-    const handle = file;
-
     hilog.info(0x041, 'ArkCat', 'dl start url=%{public}s', url);
     req.request(url, {
       method: http.RequestMethod.GET,
@@ -157,7 +145,7 @@ export class DownloadService {
         'User-Agent': 'ArkCat/1.0.0'
       },
       expectDataType: http.HttpDataType.ARRAY_BUFFER
-    }).then((resp: http.HttpResponse) => {
+    }).then(async (resp: http.HttpResponse): Promise<void> => {
       if (task.state === 'canceled') {
         return;
       }
@@ -167,49 +155,71 @@ export class DownloadService {
       if (resp.responseCode !== 200) {
         task.state = 'error';
         task.error = `HTTP ${resp.responseCode}`;
-        DownloadService.emit(task);
-        DownloadService.pumpNext();
         return;
       }
       const body = resp.result as ArrayBuffer;
-      const bytes = new Uint8Array(body);
-      let offset = 0;
-      while (offset < bytes.length) {
-        const part = bytes.slice(offset, Math.min(offset + CHUNK, bytes.length));
-        fs.writeSync(handle.fd, part.buffer as ArrayBuffer);
-        offset += part.length;
-      }
-      task.received = bytes.length;
+      // 取消后立即重试可能复用同一路径，须等上次写入关闭文件后再截断。
+      const previous = DownloadService.writes.get(path);
+      const write = DownloadService.writeBody(task, path, body, previous);
+      DownloadService.writes.set(path, write);
       try {
-        fs.closeSync(handle);
-      } catch (e) {
-        // 已关闭忽略
+        await write;
+      } finally {
+        if (DownloadService.writes.get(path) === write) {
+          DownloadService.writes.delete(path);
+        }
       }
-      DownloadService.cancelWanted.delete(assetId);
-      DownloadService.params.delete(assetId);
+      if (task.state !== 'running') {
+        return;
+      }
+      task.received = body.byteLength;
       hilog.info(0x041, 'ArkCat', 'dl done bytes=%{public}d', task.received);
       task.path = path;
       task.state = 'done';
-      DownloadService.emit(task);
-      DownloadService.pumpNext();
     }).catch((e: Error) => {
       hilog.warn(0x041, 'ArkCat', 'dl err=%{public}s', e.message);
-      try {
-        fs.closeSync(handle);
-      } catch (err) {
-        // 已关闭忽略
-      }
-      DownloadService.cancelWanted.delete(assetId);
-      DownloadService.params.delete(assetId);
       if (task.state !== 'canceled') {
         task.state = 'error';
-        task.error = `${e.message}`;
+        task.error = e.message;
       }
-      DownloadService.emit(task);
-      DownloadService.pumpNext();
+    }).finally(() => {
+      if (DownloadService.cancelWanted.get(assetId) === req) {
+        DownloadService.cancelWanted.delete(assetId);
+        DownloadService.params.delete(assetId);
+      }
+      if (task.state !== 'canceled') {
+        DownloadService.emit(task);
+        DownloadService.pumpNext();
+      }
     });
+  }
 
+  private static writes: Map<string, Promise<void>> = new Map();
 
+  private static async writeBody(task: DownloadTask, path: string, body: ArrayBuffer,
+    previous?: Promise<void>): Promise<void> {
+    if (previous !== undefined) {
+      await previous.catch(() => {
+        // 上次失败不影响本次重试
+      });
+    }
+    if (task.state !== 'running') {
+      return;
+    }
+    const file = await fs.open(path, fs.OpenMode.READ_WRITE | fs.OpenMode.CREATE | fs.OpenMode.TRUNC);
+    try {
+      let offset = 0;
+      while (offset < body.byteLength && task.state === 'running') {
+        // 正常一次写完整个响应，仅短写时复制剩余字节。
+        const written = await fs.write(file.fd, offset === 0 ? body : body.slice(offset));
+        if (written <= 0) {
+          throw new Error('Incomplete file write');
+        }
+        offset += written;
+      }
+    } finally {
+      await fs.close(file);
+    }
   }
 
   private static emit(task: DownloadTask): void {
