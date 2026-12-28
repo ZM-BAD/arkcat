@@ -65,7 +65,7 @@ export struct CodeOptionsView {
     preferences.getPreferences(ctx, PREFS_NAME)
       .then((pref: preferences.Preferences) => {
         pref.putSync(key, value);
-        pref.flushSync();
+        return pref.flush();
       })
       .catch(() => {
       });
